@@ -1902,6 +1902,27 @@ function shellHookWrite(cmds, cwd, home) {
   return false;
 }
 
+/**
+ * Inline interpreter code can build a word at run time from pieces ("sec" + "urity", chr(115), "\x73ecurity",
+ * ''.join([...]), String.fromCharCode(...)). The rules read text, so write the pieces back out as one word first.
+ * Only literal pieces are joined. Words built from a file, the environment or the network stay out of reach.
+ */
+function joinLiteralPieces(text) {
+  let out = text;
+  for (let i = 0; i < 6; i += 1) {
+    const prev = out;
+    out = out
+      .replace(/\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\([0-7]{3})/g, (m, x, u, o) => String.fromCharCode(x ? parseInt(x, 16) : u ? parseInt(u, 16) : parseInt(o, 8)))
+      .replace(/\b(?:chr|String\.fromCharCode)\(\s*(\d{1,3})\s*\)/g, (m, n) => `"${String.fromCharCode(Number(n))}"`)
+      .replace(/\bString\.fromCharCode\(\s*((?:\d{1,3}\s*,\s*)*\d{1,3})\s*\)/g, (m, list) => `"${list.split(',').map((n) => String.fromCharCode(Number(n))).join('')}"`)
+      .replace(/\[\s*((?:(["'])[^"'\\]*\2\s*,?\s*)+)\]\s*\.\s*join\(\s*(?:''|"")\s*\)/g, (m, items) => `"${[...items.matchAll(/(["'])([^"'\\]*)\1/g)].map((x) => x[2]).join('')}"`)
+      .replace(/(?:''|"")\s*\.\s*join\(\s*[\[(]\s*((?:(["'])[^"'\\]*\2\s*,?\s*)+)[\])]\s*\)/g, (m, items) => `"${[...items.matchAll(/(["'])([^"'\\]*)\1/g)].map((x) => x[2]).join('')}"`)
+      .replace(/(["'])([^"'\\\n]*)\1\s*\+\s*(["'])([^"'\\\n]*)\3/g, (m, q1, a, q3, b) => `"${a}${b}"`);
+    if (out === prev) break;
+  }
+  return out;
+}
+
 function evaluate(payload, ctx, settings = loadSettings(ctx)) {
   const home = ctx.home;
   const toolName = payload.tool_name || payload.toolName || '';
@@ -1917,6 +1938,13 @@ function evaluate(payload, ctx, settings = loadSettings(ctx)) {
   // Inline code (`python3 -c "import os; os.system('security ...')"`) is split by the ; inside it, so when any
   // interpreter runs, the whole command is scanned as code too.
   if (segs.some((s) => INTERPRETER_HEAD_RE.test(s.head))) segs.push({ head: 'sh', text: cmd, args: [], whole: true });
+  // The same scan on the text with literal pieces joined, so a word built at run time is still seen.
+  let joined = cmd;
+  if (cmd && segs.some((s) => INTERPRETER_HEAD_RE.test(s.head))) {
+    joined = normalize(joinLiteralPieces(rawCmd.replace(/\\(["'])/g, '$1')), home)
+      .replace(new RegExp(`((?:^|[\\s/])${MARKER}(?:\\.js)?\\s+check)\\b[^;&|\\n]*`, 'g'), '$1');
+    if (joined !== cmd) segs.push({ head: 'sh', text: joined, args: [], whole: true });
+  }
 
   const hits = [];
   const add = (rule) => { if (rule && !hits.some((h) => h.rule === rule)) hits.push({ rule, technique: RULES[rule].technique, mode: settings.modes[rule] }); };
@@ -1924,7 +1952,7 @@ function evaluate(payload, ctx, settings = loadSettings(ctx)) {
   // A part that is only the word `security` does not count when the word is nothing but a search program's pattern.
   const bareCounts = segs.some(bareSecurity) ? !securityIsOnlySearchText(rawCmd) : true;
   if (segs.some((s) => keychainRead(s, bareCounts))) add('keychain');
-  if (cmd && COOKIE_LIB_RE.test(cmd)) add('cookie-library');
+  if (cmd && (COOKIE_LIB_RE.test(cmd) || COOKIE_LIB_RE.test(joined))) add('cookie-library');
   if (segs.some(quarantineStrip)) add('quarantine');
   if (segs.some(launchctlSecret)) add('launchctl-secret');
 

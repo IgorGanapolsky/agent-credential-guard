@@ -13,7 +13,8 @@ A command that gets past a rule it should have matched counts as a vulnerability
 
 - It reads each tool call an agent asks to make, before the call runs, and denies the ones that match a rule.
 - It doesn't see what a program does after it starts. A compiled binary or a script that reads the keychain by
-  itself gets past it. Run agents in a sandbox (Docker Sandboxes, Agent Safehouse) as well, not instead.
+  itself gets past it. Inline code that joins literal pieces into a guarded word is read as the joined word, but a
+  word built from a file, the environment or the network is not. Run agents in a sandbox (Docker Sandboxes, Agent Safehouse) as well, not instead.
 - It only guards agents that have the hook installed. `mac-yolo-credential-guard doctor` shows which ones do.
 - If the installed hook can't run (a missing Node.js, a crash on load), the agent treats that as a hook error and the
   call goes ahead. `doctor` reports a hook whose Node.js is gone, and `tests/test-mac-yolo-credential-guard-installed.js`

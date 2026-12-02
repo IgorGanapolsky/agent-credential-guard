@@ -71,6 +71,7 @@ const KEYCHAIN_READ_RE = new RegExp(
   `${SECURITY_WORD}(find-generic-password|find-internet-password|dump-keychain|export|find-key)\\b`,
 );
 const KEYCHAIN_PATH_RE = /\/Library\/Keychains\/|\.keychain(-db)?$/;
+const KEYCHAIN_DIR_RE = /\/Library\/Keychains\/?$/;
 // Browser data folders named without the full path: `cd ~/Library/Application Support/Google && cp Chrome/...`, globs.
 const BROWSER_VENDOR_RE = /Library\/Application[^/]{0,12}\/(?:Google|BraveSoftware|Microsoft Edge|Arc|Chromium|Vivaldi|Firefox)(?=[/\s;&|)]|$)/;
 
@@ -144,6 +145,71 @@ function credFileRe(home) {
   return credFileRes.get(home);
 }
 
+// A glob reaches a credential file the shell expands it to, though the word never spells the name: `cat ~/.aws/cred*`,
+// `cat ~/.aws/*`, `cat ~/.net*`, `cat ~/.aws/credential[s]`. The glob is matched against a sample of each credential
+// path (any file under ~/.ssh other than the public ones is already matched by credFileRe as written).
+const CRED_GLOB_FILES = ['.aws/credentials', '.aws/sso/cache/token.json', '.aws/cli/cache/token.json', '.config/gh/hosts.yml', '.netrc',
+  '.ssh/id_rsa', '.ssh/id_ed25519', '.ssh/id_ecdsa'];
+const CRED_GLOB_DIRS = ['.ssh', '.aws', '.config/gh'];
+const GLOB_CHAR_RE = /[*?[]/;
+// Glob tokens for one path part: '*', '?', a class { set, negate }, or a literal character.
+function globTokens(part) {
+  const out = [];
+  for (let i = 0; i < part.length; i += 1) {
+    const c = part[i];
+    if (c === '*') { if (out[out.length - 1] !== '*') out.push('*'); continue; }
+    if (c === '?') { out.push('?'); continue; }
+    if (c === '[') {
+      const close = part.indexOf(']', i + 2);
+      if (close > 0) {
+        let body = part.slice(i + 1, close);
+        const negate = body[0] === '!' || body[0] === '^';
+        if (negate) body = body.slice(1);
+        out.push({ body, negate });
+        i = close;
+        continue;
+      }
+    }
+    out.push(c);
+  }
+  return out;
+}
+function classHas(body, ch) {
+  for (let i = 0; i < body.length; i += 1) {
+    if (body[i + 1] === '-' && i + 2 < body.length) {
+      if (ch >= body[i] && ch <= body[i + 2]) return true;
+      i += 2;
+    } else if (body[i] === ch) return true;
+  }
+  return false;
+}
+// The classic single-backtrack wildcard match: linear in practice and never exponential, so a word with many stars
+// (`~/.aws/****...x`) cannot stall the hook past its time limit.
+function globPartMatch(tokens, text) {
+  let t = 0;
+  let x = 0;
+  let star = -1;
+  let mark = 0;
+  const one = (tok, ch) => tok === '?' || (typeof tok === 'object' ? classHas(tok.body, ch) !== tok.negate : tok === ch);
+  while (x < text.length) {
+    if (t < tokens.length && tokens[t] !== '*' && one(tokens[t], text[x])) { t += 1; x += 1; }
+    else if (t < tokens.length && tokens[t] === '*') { star = t; mark = x; t += 1; }
+    else if (star >= 0) { t = star + 1; mark += 1; x = mark; }
+    else return false;
+  }
+  while (t < tokens.length && tokens[t] === '*') t += 1;
+  return t === tokens.length;
+}
+function globMatch(word, target) {
+  const w = word.split('/');
+  const p = target.split('/');
+  return w.length === p.length && w.every((part, k) => globPartMatch(globTokens(part), p[k]));
+}
+function globReaches(word, home, targets) {
+  if (!GLOB_CHAR_RE.test(word) || !word.startsWith('/')) return false;
+  return targets.some((t) => globMatch(word, `${home}/${t}`));
+}
+
 function credFileRead(segs, filePaths, toolName, home, cwd) {
   const { file, dir } = credFileRe(home);
   if (filePaths.some((p) => file.test(p) || (/^(Grep|search_file_content|grep_search)$/i.test(toolName) && dir.test(p)))) return true;
@@ -151,7 +217,7 @@ function credFileRead(segs, filePaths, toolName, home, cwd) {
   // (`cd ~/.ssh && cat id_ed25519`, `cd ~ && cat .ssh/id_rsa`).
   let here = cwd && cwd.startsWith('/') ? cwd : '';
   const resolve = (w) => (w.startsWith('/') || !here || w.startsWith('-') || w.includes('=') ? w : path.resolve(here, w));
-  const credWord = (w) => file.test(w) || file.test(resolve(w));
+  const credWord = (w) => file.test(w) || file.test(resolve(w)) || globReaches(resolve(w), home, CRED_GLOB_FILES);
   for (const x of segs) {
     if (x.whole) continue;
     if (x.head === 'cd') {
@@ -183,7 +249,7 @@ function credFileRead(segs, filePaths, toolName, home, cwd) {
     }
     if (file.test(x.exe) || operands.some(credWord)) return true;
     const findRuns = x.head === 'find' && x.args.some((a) => /^-(exec|execdir|ok|okdir)$/.test(a));
-    if ((CRED_DIR_HEADS.has(x.head) || findRuns) && operands.some((w) => dir.test(w) || dir.test(resolve(w)))) return true;
+    if ((CRED_DIR_HEADS.has(x.head) || findRuns) && operands.some((w) => dir.test(w) || dir.test(resolve(w)) || globReaches(resolve(w), home, CRED_GLOB_DIRS))) return true;
   }
   return false;
 }
@@ -869,9 +935,11 @@ function tmpExecIn(text, startDir, home, depth) {
   return false;
 }
 
-const TCC_DB_RE = /com\.apple\.TCC\/TCC\.db|\/TCC\.db\b/;
+const TCC_DB_RE = /com\.apple\.TCC\/|\/TCC\.db\b/;
 function tccTouch(seg) {
   if (seg.head === 'tccutil') return true;
+  // Moving into the privacy database folder, so a later `sqlite3 TCC.db .dump` names the file without its path.
+  if (seg.head === 'cd' && seg.args.some((a) => /com\.apple\.TCC\/?$/.test(a))) return true;
   return !TEXT_ONLY(seg) && TCC_DB_RE.test(seg.text);
 }
 
@@ -1962,7 +2030,11 @@ function evaluate(payload, ctx, settings = loadSettings(ctx)) {
       if (nearBrowser && (CHROMIUM_STORE_RE.test(cmd) || COPY_TOOL_RE.test(cmd) || /\bfind\b.*-exec/.test(cmd))) return 'browser-store';
       if (claudeSessionTouch(cmd, segs, cwd)) return 'browser-store';
       if (safariCookies(cmd, home) || /Cookies\.binarycookies/.test(cmd) || FIREFOX_RE.test(cmd)) return 'browser-store';
-      const inKeychains = cwd && /\/Library\/Keychains(\/|$)/.test(cwd);
+      // The folder the command runs in, or one it moves to with `cd` (`cd ~/Library/Keychains && cp login.keychain-db x`).
+      const inKeychains = (cwd && /\/Library\/Keychains(\/|$)/.test(cwd))
+        || segs.some((x) => x.head === 'cd' && x.args.some((a) => KEYCHAIN_DIR_RE.test(a)));
+      // The whole folder copied or archived: `tar czf k.tgz ~/Library/Keychains`, `cp -r ~/Library/Keychains ./k`.
+      if (segs.some((x) => !x.whole && ARCHIVE_COPY_HEADS.has(x.head) && x.args.some((a) => KEYCHAIN_DIR_RE.test(a)))) return 'keychain-file';
       if (KEYCHAIN_PATH_RE.test(cmd) || (inKeychains && /\.keychain(-db)?\b/.test(cmd)) || /(?:^|\s)Keychains\/\S*\.keychain/.test(cmd)) return 'keychain-file';
     }
     for (const p of filePaths) {

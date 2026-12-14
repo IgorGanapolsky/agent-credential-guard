@@ -102,3 +102,12 @@ reports a false failure.
 
 Part of [Mac YOLO Safeguards](https://macyolosafeguards.io), a menu bar app that cleans up the agent processes
 and MCP servers that pile up on a Mac.
+
+## Paid options
+
+This guard is free and MIT-licensed. Nothing here is gated.
+
+- **Pro Guard, $29 once.** An add-on for the Mac YOLO Safeguards menu bar app that stops leftover agent processes
+  automatically when memory runs short. 30-day refund. [Buy it](https://macyolosafeguards.io/go/pro-once?from=agent_credential_guard).
+- **Help for teams.** One-incident investigation or a rollout across your Macs, on one page:
+  [macyolosafeguards.io/teams](https://macyolosafeguards.io/teams/?from=agent_credential_guard).
